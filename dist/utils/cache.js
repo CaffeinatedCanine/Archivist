@@ -1,6 +1,5 @@
 import { getSeries, getUser, getWork, getWorkContent, setFetcher, } from "@fujocoded/ao3.js";
 import { recordAo3Request, recordCacheHit, recordError } from "./cacheStats.js";
-import { ao3Limiter } from "./ao3Limiter.js";
 const MINUTE_MS = 60 * 1000;
 const HOUR_MS = 60 * MINUTE_MS;
 const THREE_HOURS_MS = 3 * HOUR_MS;
@@ -210,91 +209,36 @@ export async function cachedGetWorkContent(workId, chapterId) {
 // download. Kept short and small: pages can be large, and the parsed caches
 // above already hold everything the bot needs for longer.
 const rawHtmlCache = new Cache(10 * MINUTE_MS, undefined, 200);
-// Browser-like headers reduce Cloudflare bot-detection challenges.
-const BROWSER_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-    Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Accept-Language": "en-US,en;q=0.9",
-};
-// Caps how long a single fetch attempt can hang, so one slow request
-// doesn't block ao3Limiter's whole queue.
-const FETCH_TIMEOUT_MS = 30 * 1000;
-// Requests already waiting beyond this many get turned away with
-// Ao3BusyError. At one request per 2.5s that's roughly a 40s wait.
-const MAX_QUEUED_REQUESTS = 15;
-// AO3/Cloudflare statuses meaning "too much traffic, back off". 429 and 502
-// mean AO3 is rate-limiting the bot (502 bad gateway is in practice AO3's
-// usual rate-limit answer, rather than 429); 503 service unavailable and
-// 529 site overloaded mean AO3 itself is overloaded.
-const BACK_OFF_STATUSES = new Map([
-    [429, "rateLimited"],
-    [502, "rateLimited"],
-    [503, "overloaded"],
-    [529, "overloaded"],
-]);
-// When AO3 sends one of those without a usable Retry-After, pause this long.
-const DEFAULT_RATE_LIMIT_PAUSE_MS = 60 * 1000;
-const MAX_RATE_LIMIT_PAUSE_MS = 10 * MINUTE_MS;
-// While set, every request on this shard is refused without reaching AO3.
-let ao3PausedUntil = 0;
-let ao3PauseReason = "overloaded";
-function pauseFromRetryAfter(header) {
-    if (header) {
-        const seconds = Number(header);
-        const ms = Number.isFinite(seconds)
-            ? seconds * 1000
-            : Date.parse(header) - Date.now();
-        if (Number.isFinite(ms) && ms > 0)
-            return Math.min(ms, MAX_RATE_LIMIT_PAUSE_MS);
-    }
-    return DEFAULT_RATE_LIMIT_PAUSE_MS;
-}
-// The only place the bot talks to AO3. Each attempt waits its turn in
-// ao3Limiter, so cache hits anywhere above never queue, and retry backoff
-// happens outside the limiter instead of holding its slot.
-export async function fetchAo3Text(url, cookie = "") {
-    return withRetry(async () => {
-        // RECEIVED counts jobs Bottleneck hasn't moved into its queue yet.
-        const { RECEIVED, QUEUED } = ao3Limiter.counts();
-        if (Date.now() < ao3PausedUntil)
-            throw new Ao3BusyError(ao3PauseReason);
-        if (RECEIVED + QUEUED >= MAX_QUEUED_REQUESTS)
-            throw new Ao3BusyError("overloaded");
-        return ao3Limiter.schedule(async () => {
-            // A pause can start while this request was waiting in the queue.
-            if (Date.now() < ao3PausedUntil)
-                throw new Ao3BusyError(ao3PauseReason);
-            const headers = cookie
-                ? { ...BROWSER_HEADERS, Cookie: cookie }
-                : BROWSER_HEADERS;
-            let response;
-            try {
-                response = await fetch(url, {
-                    headers,
-                    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-                });
-            }
-            catch (error) {
-                if (error instanceof Error && error.name === "TimeoutError") {
-                    throw new Error(`AO3 request timed out after ${FETCH_TIMEOUT_MS / 1000}s for ${url}`, { cause: error });
-                }
-                throw error;
-            }
-            const backOffReason = BACK_OFF_STATUSES.get(response.status);
-            if (backOffReason) {
-                const pauseMs = pauseFromRetryAfter(response.headers.get("Retry-After"));
-                ao3PausedUntil = Date.now() + pauseMs;
-                ao3PauseReason = backOffReason;
-                const what = backOffReason === "rateLimited" ? "rate-limited us" : "is overloaded";
-                console.warn(`AO3 ${what} (HTTP ${response.status}); pausing requests for ${Math.round(pauseMs / 1000)}s`);
-                throw new Ao3BusyError(backOffReason);
-            }
-            if (!response.ok) {
-                throw new Error(`AO3 returned HTTP ${response.status} for ${url}`);
-            }
-            return response.text();
+// Asks the manager process to fetch, so all shards share one queue and pause.
+const GATEWAY_TIMEOUT_MS = 3 * MINUTE_MS;
+const waiting = new Map();
+let nextRequestId = 0;
+process.on("message", (message) => {
+    if (message?.type === "ao3:result")
+        waiting.get(message.id)?.(message);
+});
+function askGateway(url, cookie) {
+    return new Promise((resolve, reject) => {
+        const id = ++nextRequestId;
+        const timer = setTimeout(() => {
+            waiting.delete(id);
+            reject(new Ao3BusyError("overloaded"));
+        }, GATEWAY_TIMEOUT_MS);
+        waiting.set(id, (message) => {
+            clearTimeout(timer);
+            waiting.delete(id);
+            if (message.busy)
+                reject(new Ao3BusyError(message.busy));
+            else if (message.error)
+                reject(new Error(message.error));
+            else
+                resolve(message.text);
         });
+        process.send({ type: "ao3:fetch", id, url, cookie });
     });
+}
+export async function fetchAo3Text(url, cookie = "") {
+    return withRetry(() => askGateway(url, cookie));
 }
 export async function cachedFetchText(url, cookie = "") {
     const key = `${url}::${cookie}`;
