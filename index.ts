@@ -13,14 +13,13 @@ dotenv.config({ quiet: true });
 const { token, env } = getBotCredentials();
 console.log(`Starting ShardingManager in "${env}" mode.`);
 
-
 const manager = new ShardingManager("./dist/bot.js", {
   token,
 });
 
 manager.on("shardCreate", (shard) => {
   console.log(`Launched shard ${shard.id}`);
-	attachGateway(shard);
+  attachGateway(shard);
 
   // discord.js only exposes respawnAll() from the client side — there's no
   // built-in way for a single shard to ask to be respawned on its own. The
