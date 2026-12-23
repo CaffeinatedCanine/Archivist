@@ -1,11 +1,12 @@
 import { ShardingManager } from "discord.js";
+import { attachGateway } from "./utils/ao3Gateway.ts";
+import cron from "node-cron";
 import dotenv from "dotenv";
 import fs from "node:fs";
 import { getBotCredentials } from "./utils/botEnv.ts";
 import path from "node:path";
-import readline from "node:readline";
-import cron from "node-cron";
 import { postStats } from "./utils/stats.ts";
+import readline from "node:readline";
 
 dotenv.config({ quiet: true });
 
@@ -18,6 +19,7 @@ const manager = new ShardingManager("./dist/bot.js", {
 
 manager.on("shardCreate", (shard) => {
   console.log(`Launched shard ${shard.id}`);
+  attachGateway(shard);
 
   // discord.js only exposes respawnAll() from the client side — there's no
   // built-in way for a single shard to ask to be respawned on its own. The
